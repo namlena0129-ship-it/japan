@@ -1,0 +1,71 @@
+name: render
+run-name: render ${{ inputs.run_key }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_url:
+        description: "Public Google Drive download URL of the job JSON (files, script, out)"
+        required: true
+      run_key:
+        description: "Unique run key from n8n (blk-... / asm-...)"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg jq fonts-liberation fonts-dejavu-core
+          ffmpeg -version | head -n 1
+
+      - name: Fetch job
+        run: |
+          mkdir -p work result
+          curl -fsSL --retry 5 --retry-delay 5 -o work/payload.json "${{ inputs.job_url }}"
+          if ! jq -e . work/payload.json > /dev/null 2>&1; then
+            echo "::error::Job file is not JSON. The Drive folder must be shared as 'Anyone with the link'."
+            head -c 500 work/payload.json; exit 1
+          fi
+          jq -r '.script' work/payload.json > work/run.sh
+          jq -r '.out' work/payload.json > work/out.txt
+          echo "OUT=$(cat work/out.txt)" >> "$GITHUB_ENV"
+
+      - name: Fetch files
+        working-directory: work
+        run: |
+          jq -c '.files[]' payload.json | while read -r f; do
+            name=$(echo "$f" | jq -r '.name')
+            url=$(echo "$f" | jq -r '.url')
+            echo "-> $name"
+            curl -fsSL --retry 5 --retry-delay 5 -o "$name" "$url"
+            if file "$name" | grep -qi 'html'; then
+              echo "::error::$name downloaded as HTML - file is not public on Drive"; exit 1
+            fi
+          done
+          ls -la
+
+      - name: Render
+        working-directory: work
+        run: bash run.sh
+
+      - name: Collect result
+        run: |
+          test -s "work/$OUT" || { echo "::error::Output work/$OUT not found"; exit 1; }
+          cp "work/$OUT" result/
+          ls -la result
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-${{ inputs.run_key }}
+          path: result/
+          retention-days: 1
+          compression-level: 0
